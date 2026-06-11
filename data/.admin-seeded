@@ -1,0 +1,4 @@
+Admin user seeded on 2026-06-11T04:58:29.059Z
+Username: admin
+Email: admin@localhost.com
+Note: This file prevents re-creation of admin users. Delete this file only if you want to reset admin seeding.

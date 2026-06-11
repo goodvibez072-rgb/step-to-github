@@ -1,0 +1,49 @@
+[Unit]
+Description=AmourScans Manga Platform
+Documentation=https://github.com/amourscans
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amourscans
+Group=amourscans
+WorkingDirectory=/opt/amourscans
+
+# Load all environment variables from the .env file
+EnvironmentFile=/opt/amourscans/.env
+
+# Override critical vars to ensure production mode
+Environment=NODE_ENV=production
+
+# Start the compiled production server
+ExecStart=/usr/bin/node /opt/amourscans/dist/index.js
+
+# Graceful shutdown: give the app 30 seconds to finish in-flight requests
+TimeoutStopSec=30
+KillMode=mixed
+KillSignal=SIGTERM
+
+# Auto-restart on crash (with exponential back-off up to 5 minutes)
+Restart=on-failure
+RestartSec=5s
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/amourscans/data /opt/amourscans/uploads /opt/amourscans/public
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# Logging goes to journald (view with: journalctl -u amourscans -f)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=amourscans
+
+[Install]
+WantedBy=multi-user.target
