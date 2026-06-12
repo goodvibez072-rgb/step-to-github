@@ -1,5 +1,6 @@
 {pkgs}: {
   deps = [
+    pkgs.pm2
     pkgs.pkg-config
     pkgs.gcc
     pkgs.gnumake
