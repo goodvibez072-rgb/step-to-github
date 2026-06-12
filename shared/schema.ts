@@ -1237,7 +1237,7 @@ export const insertSeriesSchema = createInsertSchema(series, {
   type: z.enum(["manga", "manhwa", "manhua", "webtoon"]).default("manga"),
   genres: z.array(z.string()).optional().transform(val => val ? JSON.stringify(val) : undefined), // Convert array to JSON string for SQLite storage
   coverImageUrl: z.string().refine(
-    (val) => val === undefined || val.startsWith('/uploads/') || val.startsWith('/api/chapters/image/') || /^https?:\/\//.test(val),
+    (val) => val === undefined || val.startsWith('/uploads/') || val.startsWith('/api/covers/') || val.startsWith('/api/chapters/image/') || /^https?:\/\//.test(val),
     "Cover image must be a valid URL or upload path"
   ).optional(),
   rating: z.coerce.number().min(0, "Rating must be at least 0").max(10, "Rating cannot exceed 10").optional(),
@@ -1286,7 +1286,7 @@ export const insertChapterSchema = createInsertSchema(chapters, {
   pages: z.array(z.string()).min(1, "At least one page is required").transform(val => JSON.stringify(val)), // Convert array to JSON string
   totalPages: z.coerce.number().int().min(1, "Must have at least 1 page").optional(), // Optional - computed by storage
   coverImageUrl: z.string().refine(
-    (val) => val === undefined || val.startsWith('/uploads/') || val.startsWith('/api/chapters/image/') || /^https?:\/\//.test(val),
+    (val) => val === undefined || val.startsWith('/uploads/') || val.startsWith('/api/covers/') || val.startsWith('/api/chapters/image/') || /^https?:\/\//.test(val),
     "Cover image must be a valid URL or upload path"
   ).optional(),
   isPublished: z.enum(["true", "false"]).default("true"),

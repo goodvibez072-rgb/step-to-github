@@ -1,4 +1,5 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
+import { fetchCsrfToken, invalidateCsrfToken } from "./csrf";
 
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
@@ -47,46 +48,8 @@ async function throwIfResNotOk(res: Response) {
   }
 }
 
-// SECURITY FIX: CSRF token cache and fetching
-// Cache includes an expiry so a stale token (e.g. after server restart) is
-// automatically refreshed rather than retried forever.
-let csrfToken: string | null = null;
-let csrfTokenExpiry: number = 0;
-const CSRF_TOKEN_TTL = 5 * 60 * 1000; // 5 minutes
-
-function invalidateCsrfCache() {
-  csrfToken = null;
-  csrfTokenExpiry = 0;
-}
-
 export function clearCsrfToken() {
-  invalidateCsrfCache();
-}
-
-async function getCsrfToken(): Promise<string> {
-  if (csrfToken && Date.now() < csrfTokenExpiry) {
-    return csrfToken;
-  }
-
-  // Invalidate before fetching to avoid a race returning a partially-set value
-  csrfToken = null;
-
-  try {
-    const response = await fetch('/api/csrf-token', {
-      credentials: 'include',
-    });
-
-    if (!response.ok) {
-      throw new Error('Failed to fetch CSRF token');
-    }
-
-    const data = await response.json();
-    csrfToken = data.csrfToken;
-    csrfTokenExpiry = Date.now() + CSRF_TOKEN_TTL;
-    return csrfToken || "";
-  } catch (error) {
-    throw error;
-  }
+  invalidateCsrfToken();
 }
 
 export async function apiRequest(
@@ -100,9 +63,9 @@ export async function apiRequest(
     headers["Content-Type"] = "application/json";
   }
 
-  // SECURITY FIX: Include CSRF token for state-changing requests
+  // Include CSRF token for state-changing requests
   if (method !== "GET" && method !== "HEAD") {
-    const token = await getCsrfToken();
+    const token = await fetchCsrfToken();
     headers["x-csrf-token"] = token;
   }
 
@@ -120,9 +83,9 @@ export async function apiRequest(
     const cloned = res.clone();
     const body = await cloned.json().catch(() => ({}));
     const msg: string = (body.message || body.error || "").toLowerCase();
-    if (msg.includes("csrf") || msg.includes("invalid") || msg.includes("forbidden")) {
-      invalidateCsrfCache();
-      const freshToken = await getCsrfToken();
+    if (msg.includes("csrf")) {
+      invalidateCsrfToken();
+      const freshToken = await fetchCsrfToken();
       headers["x-csrf-token"] = freshToken;
       const retryRes = await fetch(url, {
         method,
