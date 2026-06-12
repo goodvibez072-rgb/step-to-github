@@ -1,0 +1,2 @@
+- [better-sqlite3 native rebuild](better-sqlite3-rebuild.md) — needs python3 + gcc in PATH; use installProgrammingLanguage python-3.11 then npm rebuild
+- [AmourScans audit fixes](amourscans-audit.md) — summary of all security/bug fixes applied in the comprehensive audit session

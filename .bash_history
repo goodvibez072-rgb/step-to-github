@@ -112,3 +112,15 @@ __manus_ec=$?; trap '' PIPE; printf "%d:%s\n" $__manus_ec "$PWD" 2>/dev/null >&3
 sqlite3 /var/www/amurscans/data/database.db "SELECT id, title, isFeatured FROM series WHERE isFeatured = 'true' OR isFeatured = '1';"
 sqlite3 /var/www/amurscans/data/database.db ".schema series"
 sqlite3 /var/www/amurscans/data/database.db "SELECT id, title, is_featured FROM series WHERE is_featured = 'true' OR is_featured = '1';"
+npm install
+npm run build
+pm2 restart all
+pm2 logs
+pm2 flush
+pm2 logs
+nano /home/amurscans/shared/schema.ts
+npm run build
+pm2 restart all
+cd /home/amurscans
+npm run build
+pm2 restart all

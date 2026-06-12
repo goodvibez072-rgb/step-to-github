@@ -30,7 +30,7 @@ import { setupOAuth } from "./oauth";
 
 // Initialize Stripe if keys are available (from blueprint:javascript_stripe integration)
 const stripe = process.env.STRIPE_SECRET_KEY
-  ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: "2024-11-20.acacia" } as any)
+  ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: "2025-09-30.clover" } as any)
   : null;
 
 // Upload Progress Tracking System
@@ -613,7 +613,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const hashedPassword = await bcrypt.hash(password, saltRounds);
 
       // Create user with all provided fields
-      console.log("Creating user with data:", { username, email, profilePicture: profilePicture ? "DATA_PROVIDED" : null, country });
+      console.log("Creating user with data:", { username, email: email ? "PROVIDED" : null, profilePicture: profilePicture ? "DATA_PROVIDED" : null, country });
       const user = await storage.createUser({
         username,
         password: hashedPassword,
@@ -781,11 +781,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
         auditLogger.logLogout(userId, req).catch(console.error);
       }
       
-      // Clear cookie with matching options
+      // Clear the session cookie
       res.clearCookie("auth.sid", {
         secure: process.env.NODE_ENV === "production",
         httpOnly: true,
         sameSite: "lax"
+      });
+      // SECURITY: Also clear the double-submit CSRF cookie so the token
+      // cannot be replayed after logout.
+      res.clearCookie("psifi.x-csrf-token", {
+        secure: process.env.NODE_ENV === "production",
+        httpOnly: true,
+        sameSite: "lax",
+        path: "/"
       });
       res.json({ message: "Logout successful" });
     });
@@ -1254,7 +1262,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       fileSize: 5 * 1024 * 1024, // 5MB limit
     },
     fileFilter: (req, file, cb) => {
-      const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+      // 'image/jpg' is not a valid MIME type — browsers always send 'image/jpeg'
+      const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
       if (allowedTypes.includes(file.mimetype.toLowerCase())) {
         cb(null, true);
       } else {
@@ -2478,12 +2487,24 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Ensure covers directory exists
-  const coversUploadDir = path.join(process.cwd(), 'uploads', 'covers');
-  try {
-    await fsp.access(coversUploadDir);
-  } catch {
-    await fsp.mkdir(coversUploadDir, { recursive: true });
+  // Ensure all required upload directories exist with secure POSIX 0755 permissions.
+  // This single block guarantees every upload path is present before any multer
+  // instance is constructed, preventing ENOENT faults at request time.
+  const uploadRootDir = path.join(process.cwd(), 'uploads');
+  const coversUploadDir = path.join(uploadRootDir, 'covers');
+  for (const dir of [
+    uploadRootDir,
+    path.join(uploadRootDir, 'manga'),
+    coversUploadDir,
+    path.join(uploadRootDir, 'chapters'),
+    path.join(uploadRootDir, 'profiles'),
+    path.join(uploadRootDir, 'ads'),
+  ]) {
+    try {
+      await fsp.access(dir);
+    } catch {
+      await fsp.mkdir(dir, { recursive: true, mode: 0o755 });
+    }
   }
 
   // Configure multer for cover image uploads with disk storage
@@ -2552,13 +2573,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // ===== AD IMAGE UPLOADS =====
   
-  // Ensure ads directory exists
+  // Directory is guaranteed by the consolidated initialization block above
   const adsUploadDir = path.join(process.cwd(), 'uploads', 'ads');
-  try {
-    await fsp.access(adsUploadDir);
-  } catch {
-    await fsp.mkdir(adsUploadDir, { recursive: true });
-  }
 
   // Configure multer for ad image uploads with disk storage
   const adImageStorage = multer.diskStorage({
@@ -2730,14 +2746,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   };
 
   // Configure multer for chapter ZIP uploads
+  // Directory is guaranteed by the consolidated initialization block above
   const chaptersUploadDir = path.join(process.cwd(), "uploads", "chapters");
-  
-  // Pre-create upload directory (sync to avoid multer async issues)
-  try {
-    await fsp.access(chaptersUploadDir);
-  } catch {
-    await fsp.mkdir(chaptersUploadDir, { recursive: true });
-  }
 
   const chapterZipStorage = multer.diskStorage({
     destination: (req, file, cb) => {
@@ -5089,7 +5099,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (req.query.targetType) filters.targetType = req.query.targetType as string;
       if (req.query.startDate) filters.startDate = req.query.startDate as string;
       if (req.query.endDate) filters.endDate = req.query.endDate as string;
-      if (req.query.limit) filters.limit = parseInt(req.query.limit as string);
+      if (req.query.limit) {
+        const parsedLimit = parseInt(req.query.limit as string, 10);
+        if (!isNaN(parsedLimit) && parsedLimit > 0) filters.limit = parsedLimit;
+      }
       
       const logs = await storage.getActivityLogs(filters);
       res.json(logs);
@@ -5835,7 +5848,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/admin/backup", adminAuth, doubleCsrfProtection, async (req, res) => {
     try {
       const { spawn } = await import('child_process');
-      const backupName = req.body.name || 'admin-backup';
+      const rawName = req.body.name || 'admin-backup';
+      const backupName = rawName.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'admin-backup';
       
       // Execute the backup script
       const backup = spawn('npx', ['tsx', 'scripts/db-backup.ts', backupName], {
@@ -6438,21 +6452,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(401).json({ message: "User not found" });
       }
 
-      // Get the existing comment to check ownership
-      const existingComment = await storage.getUserComment(user.id);
-      if (!existingComment || existingComment.id !== id) {
-        // Check if the comment exists and if the user is the owner
-        const commentResults = await storage.getCommentsBySeriesId("");
-        const allComments = [...commentResults];
-        const targetComment = allComments.find(c => c.id === id);
-        
-        if (!targetComment) {
-          return res.status(404).json({ message: "Comment not found" });
-        }
-        
-        if (targetComment.userId !== user.id) {
-          return res.status(403).json({ message: "You can only edit your own comments" });
-        }
+      // Fetch the specific comment by ID — avoids O(n) full-table scan and
+      // eliminates the risk of matching the wrong comment across series.
+      const targetComment = await storage.getCommentById(id);
+      if (!targetComment) {
+        return res.status(404).json({ message: "Comment not found" });
+      }
+
+      if (targetComment.userId !== user.id) {
+        return res.status(403).json({ message: "You can only edit your own comments" });
       }
 
       const updatedComment = await storage.updateComment(id, sanitizedContent);
@@ -6482,10 +6490,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(401).json({ message: "User not found" });
       }
 
-      // Get the comment to check ownership
-      const commentsByUser = await storage.getUserComment(user.id);
-      const isOwner = commentsByUser && commentsByUser.id === id;
-      
+      // Fetch the specific comment by its ID to verify ownership
+      const targetComment = await storage.getCommentById(id);
+      if (!targetComment) {
+        return res.status(404).json({ message: "Comment not found" });
+      }
+
+      const isOwner = targetComment.userId === user.id;
+
       // Staff role or higher can moderate/delete any comment
       const hasStaffAccess = ['staff', 'admin', 'owner'].includes(user.role || '') || user.isAdmin === 'true';
 
@@ -7188,8 +7200,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { limit, startDate, endDate } = req.query;
       
+      const rawTopLimit = limit ? parseInt(limit as string, 10) : 5;
+      const safeTopLimit = (!isNaN(rawTopLimit) && rawTopLimit > 0 && rawTopLimit <= 200) ? rawTopLimit : 5;
       const topAds = await storage.getTopPerformingAds(
-        limit ? parseInt(limit as string) : 5,
+        safeTopLimit,
         startDate as string | undefined,
         endDate as string | undefined
       );
@@ -8352,11 +8366,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // GET /api/admin/monetization/purchases - Get all purchases for export (admin only)
   app.get("/api/admin/monetization/purchases", isStaffOrAbove, async (req: any, res) => {
     try {
-      const { limit = '1000', offset = '0', status } = req.query;
+      const { limit = '200', offset = '0', status } = req.query;
+      const rawPurchaseLimit = parseInt(limit as string, 10);
+      const safePurchaseLimit = (!isNaN(rawPurchaseLimit) && rawPurchaseLimit > 0 && rawPurchaseLimit <= 200) ? rawPurchaseLimit : 200;
+      const rawPurchaseOffset = parseInt(offset as string, 10);
+      const safePurchaseOffset = (!isNaN(rawPurchaseOffset) && rawPurchaseOffset >= 0) ? rawPurchaseOffset : 0;
       
       const purchases = await storage.getAllPurchases(
-        parseInt(limit as string),
-        parseInt(offset as string),
+        safePurchaseLimit,
+        safePurchaseOffset,
         status as string
       );
       
@@ -8490,7 +8508,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
         startDate = new Date(now.getTime() - 365 * 24 * 60 * 60 * 1000).toISOString();
       }
       
-      const packages = await storage.getTopSellingPackages(parseInt(limit as string), startDate, endDate);
+      const rawPkgLimit = parseInt(limit as string, 10);
+      const safePkgLimit = (!isNaN(rawPkgLimit) && rawPkgLimit > 0 && rawPkgLimit <= 200) ? rawPkgLimit : 10;
+      const packages = await storage.getTopSellingPackages(safePkgLimit, startDate, endDate);
       res.json(packages);
     } catch (error) {
       console.error("Error fetching top packages:", error);
@@ -8974,116 +8994,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // ========== STRIPE WEBHOOKS ==========
-
-  // Stripe webhook for handling payment events
-  app.post("/api/webhooks/stripe", express.raw({ type: 'application/json' }), async (req, res) => {
-    if (!stripe) {
-      return res.status(503).json({ message: "Stripe not configured" });
-    }
-
-    const sig = req.headers['stripe-signature'];
-    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
-
-    if (!sig || !webhookSecret) {
-      return res.status(400).json({ message: "Missing signature or webhook secret" });
-    }
-
-    let event;
-
-    try {
-      event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
-    } catch (err: any) {
-      console.error('Webhook signature verification failed:', err.message);
-      return res.status(400).json({ message: `Webhook Error: ${err.message}` });
-    }
-
-    try {
-      switch (event.type) {
-        case 'payment_intent.succeeded': {
-          const paymentIntent: any = event.data.object;
-          const { userId, packageId, currencyAmount, bonusPercentage } = paymentIntent.metadata;
-
-          if (userId && packageId && currencyAmount) {
-            const totalCoins = parseInt(currencyAmount) + Math.floor((parseInt(currencyAmount) * parseInt(bonusPercentage || '0')) / 100);
-            
-            await storage.recordCurrencyPurchase({
-              userId,
-              packageId,
-              amountPaid: (paymentIntent.amount / 100).toFixed(2),
-              currencyReceived: totalCoins,
-              paymentProvider: 'stripe',
-              transactionId: paymentIntent.id,
-              status: 'completed'
-            });
-
-            await storage.processCurrencyChange(
-              userId,
-              totalCoins,
-              'purchase',
-              `Purchased ${currencyAmount} coins (+${bonusPercentage}% bonus)`,
-              packageId
-            );
-          }
-          break;
-        }
-
-        case 'invoice.payment_succeeded': {
-          const invoice: any = event.data.object;
-          const subscriptionId = invoice.subscription;
-          
-          if (subscriptionId) {
-            const subscriptionResponse = await stripe.subscriptions.retrieve(subscriptionId);
-            const subscription = subscriptionResponse as any;
-            const userId = subscription.metadata?.userId;
-            const packageId = subscription.metadata?.packageId;
-
-            if (userId && packageId) {
-              await storage.activateUserSubscription({
-                userId,
-                packageId,
-                stripeCustomerId: subscription.customer as string,
-                stripeSubscriptionId: subscription.id,
-                currentPeriodStart: new Date((subscription.current_period_start || Date.now() / 1000) * 1000).toISOString(),
-                currentPeriodEnd: new Date((subscription.current_period_end || Date.now() / 1000) * 1000).toISOString(),
-              });
-            }
-          }
-          break;
-        }
-
-        case 'customer.subscription.deleted': {
-          const subscription: any = event.data.object;
-          if (subscription.id) {
-            await storage.expireUserSubscription(subscription.id);
-          }
-          break;
-        }
-
-        case 'customer.subscription.updated': {
-          const subscription: any = event.data.object;
-          if (subscription.id) {
-            await storage.updateUserSubscriptionStatus(
-              subscription.id,
-              subscription.status,
-              subscription.cancel_at_period_end
-            );
-          }
-          break;
-        }
-      }
-
-      res.json({ received: true });
-    } catch (error: any) {
-      console.error('Error processing webhook:', error);
-      res.status(500).json({ message: error.message });
-    }
-  });
+  // NOTE: Stripe webhook handler is registered in server/index.ts (before express.json middleware)
+  // to preserve the raw body required for signature verification. Do not register it here.
 
   // RSS Feed Routes for Series Updates
   app.get("/api/rss/all", async (req, res) => {
     try {
-      const limit = parseInt(req.query.limit as string) || 50;
+      const rawLimit = parseInt(req.query.limit as string, 10);
+      const limit = (!isNaN(rawLimit) && rawLimit > 0 && rawLimit <= 200) ? rawLimit : 50;
       const allSeries = await storage.getAllSeries();
       const recentSeries = allSeries
         .sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? Date.now()).getTime() - new Date(a.updatedAt ?? a.createdAt ?? Date.now()).getTime())

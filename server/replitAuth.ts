@@ -22,6 +22,7 @@ declare module "express-session" {
     createdAt?: number;
     lastActivity?: number;
     lastRenewal?: number;
+    testMode?: boolean;
   }
 }
 

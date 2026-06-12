@@ -59,6 +59,10 @@ function invalidateCsrfCache() {
   csrfTokenExpiry = 0;
 }
 
+export function clearCsrfToken() {
+  invalidateCsrfCache();
+}
+
 async function getCsrfToken(): Promise<string> {
   if (csrfToken && Date.now() < csrfTokenExpiry) {
     return csrfToken;

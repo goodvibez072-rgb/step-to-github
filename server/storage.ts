@@ -241,6 +241,7 @@ export interface IStorage {
   createComment(commentData: InsertComment): Promise<CommentWithUser>;
   updateComment(id: string, content: string): Promise<CommentWithUser | undefined>;
   deleteComment(id: string): Promise<boolean>;
+  getCommentById(id: string): Promise<{ id: string; userId: string; seriesId: string | null; chapterId: string | null; content: string } | undefined>;
   getCommentsBySeriesId(seriesId: string): Promise<CommentWithUser[]>;
   getCommentsByChapterId(chapterId: string): Promise<CommentWithUser[]>;
   getUserComment(userId: string, seriesId?: string, chapterId?: string): Promise<CommentWithUser | undefined>;
@@ -3457,6 +3458,21 @@ export class DatabaseStorage implements IStorage {
     };
   }
 
+  async getCommentById(id: string): Promise<{ id: string; userId: string; seriesId: string | null; chapterId: string | null; content: string } | undefined> {
+    const result = await db
+      .select({
+        id: comments.id,
+        userId: comments.userId,
+        seriesId: comments.seriesId,
+        chapterId: comments.chapterId,
+        content: comments.content,
+      })
+      .from(comments)
+      .where(eq(comments.id, id))
+      .limit(1);
+    return result[0];
+  }
+
   async deleteComment(id: string): Promise<boolean> {
     try {
       await db.delete(comments).where(eq(comments.id, id));
@@ -4010,49 +4026,44 @@ export class DatabaseStorage implements IStorage {
     relatedEntityId?: string
   ): Promise<{ success: boolean; newBalance?: number; error?: string }> {
     try {
-      // Use Drizzle to get current balance to ensure consistency
-      const userResult = await db
-        .select({ username: users.username, currencyBalance: users.currencyBalance })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
-      
-      if (!userResult || userResult.length === 0) {
-        return { success: false, error: "User not found" };
-      }
-      
-      const user = userResult[0];
-      const currentBalance = user.currencyBalance ?? 0;
-      const newBalance = currentBalance + amount;
-      
-      console.log(`[BALANCE] User: ${user.username}, Current: ${currentBalance}, Amount: ${amount}, New: ${newBalance}`);
-      
+      // CRITICAL: All reads AND writes happen inside a single SQLite transaction.
+      // Reading balance outside the transaction then writing inside caused a TOCTOU
+      // race condition — two concurrent requests could both read the same stale
+      // balance and both succeed, leading to overdraft.
       const result = sqlite.transaction(() => {
-        
-        // Only prevent negative balances for non-admin operations
-        // Admin operations (admin_grant, admin_deduct) can create negative balances for corrections/refunds
+        const userRow = sqlite.prepare(
+          `SELECT username, currency_balance FROM users WHERE id = ? LIMIT 1`
+        ).get(userId) as { username: string; currency_balance: number } | undefined;
+
+        if (!userRow) {
+          throw new Error("User not found");
+        }
+
+        const currentBalance = userRow.currency_balance ?? 0;
+        const newBalance = currentBalance + amount;
+
         const isAdminOperation = type.includes('admin');
         if (newBalance < 0 && !isAdminOperation) {
           throw new Error("Insufficient currency balance");
         }
-        
+
         const transactionId = randomBytes(16).toString('hex');
         const now = new Date().toISOString();
-        
+
         sqlite.prepare(`
           INSERT INTO currency_transactions (id, user_id, amount, type, description, related_entity_id, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `).run(transactionId, userId, amount, type, description, relatedEntityId || null, now);
-        
+
         sqlite.prepare(`
-          UPDATE users 
+          UPDATE users
           SET currency_balance = ?, updated_at = datetime('now')
           WHERE id = ?
         `).run(newBalance, userId);
-        
+
         return { success: true, newBalance };
       })();
-      
+
       return result;
     } catch (error) {
       console.error("Error processing currency change:", error);

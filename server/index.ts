@@ -121,7 +121,7 @@ app.use(helmet({
 // Stripe webhook processing
 import Stripe from "stripe";
 const stripe = process.env.STRIPE_SECRET_KEY
-  ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: "2024-11-20.acacia" } as any)
+  ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: "2025-09-30.clover" } as any)
   : null;
 
 app.post("/api/webhooks/stripe", express.raw({ type: 'application/json' }), async (req, res) => {
@@ -150,61 +150,110 @@ app.post("/api/webhooks/stripe", express.raw({ type: 'application/json' }), asyn
   }
 
   try {
-    if (event.type === 'payment_intent.succeeded') {
-      const paymentIntent = event.data.object as Stripe.PaymentIntent;
-      const metadata = paymentIntent.metadata;
+    const { storage } = await import("./storage");
 
-      if (metadata.userId && metadata.packageId) {
-        const { storage } = await import("./storage");
-        
-        const existingPurchase = await storage.getPurchaseByTransactionId(paymentIntent.id);
-        if (existingPurchase) {
-          console.log(`Payment ${paymentIntent.id} already processed, skipping`);
-          return res.json({ received: true, already_processed: true });
+    switch (event.type) {
+      case 'payment_intent.succeeded': {
+        const paymentIntent = event.data.object as Stripe.PaymentIntent;
+        const metadata = paymentIntent.metadata;
+
+        if (metadata.userId && metadata.packageId) {
+          const existingPurchase = await storage.getPurchaseByTransactionId(paymentIntent.id);
+          if (existingPurchase) {
+            console.log(`Payment ${paymentIntent.id} already processed, skipping`);
+            return res.json({ received: true, already_processed: true });
+          }
+
+          const packages = await storage.getCurrencyPackages(false);
+          const currencyPackage = packages.find(p => p.id === metadata.packageId);
+
+          if (!currencyPackage) {
+            console.error(`Package ${metadata.packageId} not found`);
+            return res.status(400).json({ error: "Package not found" });
+          }
+
+          const expectedAmount = Math.round(parseFloat(currencyPackage.priceUSD) * 100);
+          if (paymentIntent.amount !== expectedAmount) {
+            console.error(`Amount mismatch: expected ${expectedAmount}, got ${paymentIntent.amount}`);
+            return res.status(400).json({ error: "Amount mismatch" });
+          }
+
+          const currencyAmount = currencyPackage.currencyAmount;
+          const bonusPercentage = currencyPackage.bonusPercentage;
+          const totalCoins = currencyAmount + Math.floor((currencyAmount * bonusPercentage) / 100);
+
+          const currencyResult = await storage.processCurrencyChange(
+            metadata.userId,
+            totalCoins,
+            'purchase',
+            `Purchased ${metadata.packageName}`,
+            metadata.packageId
+          );
+
+          if (!currencyResult.success) {
+            console.error(`Failed to add currency: ${currencyResult.error}`);
+            return res.status(500).json({ error: currencyResult.error });
+          }
+
+          await storage.createUserPurchase({
+            userId: metadata.userId,
+            packageId: metadata.packageId,
+            amountPaid: (paymentIntent.amount / 100).toFixed(2),
+            currencyReceived: totalCoins,
+            paymentProvider: 'stripe',
+            transactionId: paymentIntent.id,
+            status: 'completed',
+          });
+
+          console.log(`Payment ${paymentIntent.id} processed for user ${metadata.userId}: +${totalCoins} coins`);
         }
-        
-        const packages = await storage.getCurrencyPackages(false);
-        const currencyPackage = packages.find(p => p.id === metadata.packageId);
-        
-        if (!currencyPackage) {
-          console.error(`Package ${metadata.packageId} not found`);
-          return res.status(400).json({ error: "Package not found" });
+        break;
+      }
+
+      case 'invoice.payment_succeeded': {
+        const invoice = event.data.object as Stripe.Invoice;
+        const subscriptionId = (invoice as any).subscription as string | null;
+
+        if (subscriptionId) {
+          const subscription = await stripe.subscriptions.retrieve(subscriptionId) as any;
+          const userId = subscription.metadata?.userId;
+          const packageId = subscription.metadata?.packageId;
+
+          if (userId && packageId) {
+            await storage.activateUserSubscription({
+              userId,
+              packageId,
+              stripeCustomerId: subscription.customer as string,
+              stripeSubscriptionId: subscription.id,
+              currentPeriodStart: new Date((subscription.current_period_start || Date.now() / 1000) * 1000).toISOString(),
+              currentPeriodEnd: new Date((subscription.current_period_end || Date.now() / 1000) * 1000).toISOString(),
+            });
+            console.log(`Subscription activated for user ${userId}`);
+          }
         }
+        break;
+      }
 
-        const expectedAmount = Math.round(parseFloat(currencyPackage.priceUSD) * 100);
-        if (paymentIntent.amount !== expectedAmount) {
-          console.error(`Amount mismatch: expected ${expectedAmount}, got ${paymentIntent.amount}`);
-          return res.status(400).json({ error: "Amount mismatch" });
+      case 'customer.subscription.deleted': {
+        const subscription = event.data.object as Stripe.Subscription;
+        if (subscription.id) {
+          await storage.expireUserSubscription(subscription.id);
+          console.log(`Subscription expired: ${subscription.id}`);
         }
+        break;
+      }
 
-        const currencyAmount = currencyPackage.currencyAmount;
-        const bonusPercentage = currencyPackage.bonusPercentage;
-        const totalCoins = currencyAmount + Math.floor((currencyAmount * bonusPercentage) / 100);
-
-        const currencyResult = await storage.processCurrencyChange(
-          metadata.userId,
-          totalCoins,
-          'purchase',
-          `Purchased ${metadata.packageName}`,
-          metadata.packageId
-        );
-
-        if (!currencyResult.success) {
-          console.error(`Failed to add currency: ${currencyResult.error}`);
-          return res.status(500).json({ error: currencyResult.error });
+      case 'customer.subscription.updated': {
+        const subscription = event.data.object as Stripe.Subscription;
+        if (subscription.id) {
+          await storage.updateUserSubscriptionStatus(
+            subscription.id,
+            subscription.status,
+            subscription.cancel_at_period_end
+          );
+          console.log(`Subscription updated: ${subscription.id} → ${subscription.status}`);
         }
-
-        await storage.createUserPurchase({
-          userId: metadata.userId,
-          packageId: metadata.packageId,
-          amountPaid: (paymentIntent.amount / 100).toFixed(2),
-          currencyReceived: totalCoins,
-          paymentProvider: 'stripe',
-          transactionId: paymentIntent.id,
-          status: 'completed',
-        });
-
-        console.log(`Successfully processed payment ${paymentIntent.id} for user ${metadata.userId}`);
+        break;
       }
     }
 
@@ -284,8 +333,9 @@ app.use((req, res, next) => {
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     const status = err.status || err.statusCode || 500;
     const message = err.message || "Internal Server Error";
-    res.status(status).json({ message });
-    throw err;
+    if (!res.headersSent) {
+      res.status(status).json({ message });
+    }
   });
 
   const appEnv = app.get("env");

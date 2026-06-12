@@ -55,6 +55,7 @@ const Referrals = lazy(() => import("@/pages/Referrals"));
 const Loyalty = lazy(() => import("@/pages/Loyalty"));
 const Wallet = lazy(() => import("@/pages/Wallet"));
 const AdminFlashSales = lazy(() => import("@/pages/AdminFlashSales"));
+const AdminBattlePass = lazy(() => import("@/pages/AdminBattlePass"));
 const AdminSubscriptions = lazy(() => import("@/pages/AdminSubscriptions"));
 const RoleAuthority = lazy(() => import("@/pages/RoleAuthority"));
 const SecurityDashboard = lazy(() => import("@/pages/SecurityDashboard"));
@@ -210,6 +211,13 @@ function Router() {
           <ErrorBoundary>
             <Suspense fallback={<AdminLoadingFallback />}>
               <AdminFlashSales />
+            </Suspense>
+          </ErrorBoundary>
+        </Route>
+        <Route path="/admin/battle-pass">
+          <ErrorBoundary>
+            <Suspense fallback={<AdminLoadingFallback />}>
+              <AdminBattlePass />
             </Suspense>
           </ErrorBoundary>
         </Route>

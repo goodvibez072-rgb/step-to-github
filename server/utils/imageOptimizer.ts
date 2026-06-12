@@ -1,6 +1,8 @@
 import sharp from 'sharp';
 import fs from 'fs/promises';
 import path from 'path';
+import os from 'os';
+import { randomBytes } from 'crypto';
 
 export interface ImageOptimizationOptions {
   quality?: number;
@@ -22,11 +24,14 @@ export interface OptimizedImageResult {
 }
 
 /**
- * Optimizes an image by converting it to WebP, AVIF, and optimized JPEG
- * @param inputPath - Path to the original image
- * @param outputDir - Directory to save optimized images
- * @param options - Optimization options
- * @returns Paths to all generated image formats and compression stats
+ * Optimizes an image by converting it to WebP, AVIF, and optimized JPEG.
+ *
+ * IMPORTANT: All Sharp processing is performed inside an isolated temporary
+ * directory (os.tmpdir()/<uuid>/) to prevent the "Cannot use same file for
+ * input and output" crash that occurs when inputPath and the derived JPEG
+ * output path resolve to the same file (e.g. uploads/covers/cover-X.jpg →
+ * uploads/covers/cover-X.jpg).  Finished files are atomically renamed into
+ * outputDir only after Sharp has released all handles.
  */
 export async function optimizeImage(
   inputPath: string,
@@ -42,80 +47,104 @@ export async function optimizeImage(
     thumbnailWidth = 300,
   } = options;
 
+  // Unique staging directory — isolates all Sharp I/O from the final location
+  const stagingDir = path.join(os.tmpdir(), `imgopt-${randomBytes(8).toString('hex')}`);
+
   try {
     // Get original file stats
     const stats = await fs.stat(inputPath);
     const originalSize = stats.size;
 
-    // Parse filename
     const ext = path.extname(inputPath);
     const basename = path.basename(inputPath, ext);
-    
-    // Ensure output directory exists
-    await fs.mkdir(outputDir, { recursive: true });
 
-    // Load and process image with sharp
+    // Create both staging and output directories
+    await fs.mkdir(stagingDir, { recursive: true });
+    await fs.mkdir(outputDir, { recursive: true, mode: 0o755 });
+
+    // Load image into a Sharp pipeline
     let pipeline = sharp(inputPath);
 
-    // Resize if dimensions provided
     if (width || height) {
       pipeline = pipeline.resize(width, height, { fit });
     }
 
-    // Generate WebP (primary format - best compression)
-    const webpPath = path.join(outputDir, `${basename}.webp`);
-    await pipeline
-      .clone()
-      .webp({ quality, effort: 6 })
-      .toFile(webpPath);
+    // --- Generate WebP (primary format) into staging dir ---
+    const stagingWebpPath = path.join(stagingDir, `${basename}.webp`);
+    await pipeline.clone().webp({ quality, effort: 6 }).toFile(stagingWebpPath);
 
-    // Generate AVIF (next-gen format - even better compression)
-    const avifPath = path.join(outputDir, `${basename}.avif`);
+    // --- Generate AVIF (next-gen) into staging dir ---
+    const stagingAvifPath = path.join(stagingDir, `${basename}.avif`);
+    let avifGenerated = false;
     try {
-      await pipeline
-        .clone()
-        .avif({ quality, effort: 6 })
-        .toFile(avifPath);
+      await pipeline.clone().avif({ quality, effort: 6 }).toFile(stagingAvifPath);
+      avifGenerated = true;
     } catch (error) {
       console.warn('[ImageOptimizer] AVIF generation failed (libavif may not be available):', error);
     }
 
-    // Generate optimized JPEG (fallback for older browsers)
-    const jpegPath = path.join(outputDir, `${basename}.jpg`);
-    await pipeline
-      .clone()
-      .jpeg({ quality, mozjpeg: true })
-      .toFile(jpegPath);
+    // --- Generate JPEG fallback into staging dir ---
+    const stagingJpegPath = path.join(stagingDir, `${basename}.jpg`);
+    await pipeline.clone().jpeg({ quality, mozjpeg: true }).toFile(stagingJpegPath);
 
-    // Generate thumbnail if requested
-    let thumbnailPath: string | undefined;
+    // --- Generate thumbnail (WebP) into staging dir ---
+    let stagingThumbPath: string | undefined;
     if (generateThumbnail) {
-      thumbnailPath = path.join(outputDir, `${basename}_thumb.webp`);
+      stagingThumbPath = path.join(stagingDir, `${basename}_thumb.webp`);
+      // Re-open from inputPath (not the pipeline) to avoid stale handle reuse
       await sharp(inputPath)
         .resize(thumbnailWidth, null, { fit: 'inside' })
         .webp({ quality: 80 })
-        .toFile(thumbnailPath);
+        .toFile(stagingThumbPath);
     }
 
-    // Calculate compression stats
-    const webpStats = await fs.stat(webpPath);
+    // --- Atomically move files from staging → outputDir ---
+    const finalWebpPath = path.join(outputDir, `${basename}.webp`);
+    const finalAvifPath = path.join(outputDir, `${basename}.avif`);
+    const finalJpegPath = path.join(outputDir, `${basename}.jpg`);
+    const finalThumbPath = stagingThumbPath
+      ? path.join(outputDir, `${basename}_thumb.webp`)
+      : undefined;
+
+    await fs.rename(stagingWebpPath, finalWebpPath);
+    if (avifGenerated) {
+      await fs.rename(stagingAvifPath, finalAvifPath);
+    }
+    await fs.rename(stagingJpegPath, finalJpegPath);
+    if (stagingThumbPath && finalThumbPath) {
+      await fs.rename(stagingThumbPath, finalThumbPath);
+    }
+
+    // Compression stats
+    const webpStats = await fs.stat(finalWebpPath);
     const optimizedSize = webpStats.size;
     const compressionRatio = ((originalSize - optimizedSize) / originalSize) * 100;
 
-    console.log(`[ImageOptimizer] Optimized ${basename}: ${originalSize} bytes → ${optimizedSize} bytes (${compressionRatio.toFixed(1)}% reduction)`);
+    console.log(
+      `[ImageOptimizer] Optimized ${basename}: ${originalSize} bytes → ${optimizedSize} bytes (${compressionRatio.toFixed(1)}% reduction)`
+    );
 
     return {
-      webpPath,
-      avifPath: await fileExists(avifPath) ? avifPath : undefined,
-      jpegPath,
-      thumbnailPath,
+      webpPath: finalWebpPath,
+      avifPath: avifGenerated ? finalAvifPath : undefined,
+      jpegPath: finalJpegPath,
+      thumbnailPath: finalThumbPath,
       originalSize,
       optimizedSize,
       compressionRatio,
     };
   } catch (error) {
     console.error('[ImageOptimizer] Error optimizing image:', error);
-    throw new Error(`Image optimization failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    throw new Error(
+      `Image optimization failed: ${error instanceof Error ? error.message : 'Unknown error'}`
+    );
+  } finally {
+    // Always clean up the staging directory
+    try {
+      await fs.rm(stagingDir, { recursive: true, force: true });
+    } catch {
+      // Non-fatal — OS will reclaim tmpdir on reboot
+    }
   }
 }
 
@@ -142,7 +171,8 @@ export async function optimizeImages(
 }
 
 /**
- * Convert existing JPEG/PNG to WebP/AVIF without resizing
+ * Convert existing JPEG/PNG to WebP/AVIF without resizing.
+ * Also uses a temp staging directory to avoid same-file collisions.
  */
 export async function convertToModernFormats(
   inputPath: string,
@@ -150,34 +180,42 @@ export async function convertToModernFormats(
 ): Promise<{ webpPath: string; avifPath?: string }> {
   const dir = outputDir || path.dirname(inputPath);
   const basename = path.basename(inputPath, path.extname(inputPath));
+  const stagingDir = path.join(os.tmpdir(), `imgconv-${randomBytes(8).toString('hex')}`);
 
-  await fs.mkdir(dir, { recursive: true });
-
-  const webpPath = path.join(dir, `${basename}.webp`);
-  await sharp(inputPath).webp({ quality: 85, effort: 6 }).toFile(webpPath);
-
-  let avifPath: string | undefined;
   try {
-    avifPath = path.join(dir, `${basename}.avif`);
-    await sharp(inputPath).avif({ quality: 85, effort: 6 }).toFile(avifPath);
+    await fs.mkdir(stagingDir, { recursive: true });
+    await fs.mkdir(dir, { recursive: true, mode: 0o755 });
+
+    const stagingWebpPath = path.join(stagingDir, `${basename}.webp`);
+    await sharp(inputPath).webp({ quality: 85, effort: 6 }).toFile(stagingWebpPath);
+
+    let stagingAvifPath: string | undefined;
+    let avifGenerated = false;
+    try {
+      stagingAvifPath = path.join(stagingDir, `${basename}.avif`);
+      await sharp(inputPath).avif({ quality: 85, effort: 6 }).toFile(stagingAvifPath);
+      avifGenerated = true;
+    } catch (error) {
+      console.warn('[ImageOptimizer] AVIF conversion skipped:', error);
+    }
+
+    const finalWebpPath = path.join(dir, `${basename}.webp`);
+    await fs.rename(stagingWebpPath, finalWebpPath);
+
+    let finalAvifPath: string | undefined;
+    if (avifGenerated && stagingAvifPath) {
+      finalAvifPath = path.join(dir, `${basename}.avif`);
+      await fs.rename(stagingAvifPath, finalAvifPath);
+    }
+
+    return { webpPath: finalWebpPath, avifPath: finalAvifPath };
   } catch (error) {
-    console.warn('[ImageOptimizer] AVIF conversion skipped:', error);
-  }
-
-  return {
-    webpPath,
-    avifPath: avifPath && await fileExists(avifPath) ? avifPath : undefined,
-  };
-}
-
-/**
- * Helper to check if file exists
- */
-async function fileExists(filepath: string): Promise<boolean> {
-  try {
-    await fs.access(filepath);
-    return true;
-  } catch {
-    return false;
+    throw error;
+  } finally {
+    try {
+      await fs.rm(stagingDir, { recursive: true, force: true });
+    } catch {
+      // Non-fatal
+    }
   }
 }
