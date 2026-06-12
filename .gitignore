@@ -65,3 +65,12 @@ backup/
 backups/
 .npm/
 *.tar.gz
+
+node_modules/
+dist/
+.env
+uploads/
+*.zip
+*.tar.gz
+*.log
+*.tmp
