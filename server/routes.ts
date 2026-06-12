@@ -582,6 +582,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const result = signupUserSchema.safeParse(req.body);
       if (!result.success) {
+        console.error("[signup] Zod validation failed:", JSON.stringify(result.error.format(), null, 2));
         return res.status(400).json({ 
           message: "Invalid input", 
           errors: result.error.errors 
@@ -670,6 +671,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const result = loginUserSchema.safeParse(req.body);
       if (!result.success) {
+        console.error("[login] Zod validation failed:", JSON.stringify(result.error.format(), null, 2));
         return res.status(400).json({ 
           message: "Invalid input", 
           errors: result.error.errors 
@@ -1130,6 +1132,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const result = dmcaNoticeSchema.safeParse(req.body);
       if (!result.success) {
+        console.error("[dmca] Zod validation failed:", JSON.stringify(result.error.format(), null, 2));
         return res.status(400).json({ 
           message: "Invalid input", 
           errors: result.error.errors 
@@ -1311,6 +1314,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const validationResult = updateProfileSchema.safeParse(req.body);
       if (!validationResult.success) {
+        console.error("[update-profile] Zod validation failed:", JSON.stringify(validationResult.error.format(), null, 2));
         return res.status(400).json({
           message: "Invalid input data",
           errors: validationResult.error.errors
@@ -1437,6 +1441,40 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // POST /api/user/profile-picture-url - Update profile picture via pasted URL
+  app.post("/api/user/profile-picture-url", doubleCsrfProtection, async (req: any, res) => {
+    try {
+      if (!req.session?.user) {
+        return res.status(401).json({ message: "Not authenticated" });
+      }
+
+      const { url } = req.body;
+      if (!url || typeof url !== "string" || !url.trim()) {
+        return res.status(400).json({ message: "A non-empty url field is required" });
+      }
+
+      const trimmed = url.trim();
+      if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith('/')) {
+        return res.status(400).json({ message: "URL must start with http://, https://, or /" });
+      }
+
+      const currentUser = await storage.getUserByUsername(req.session.user.username);
+      if (!currentUser) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      await storage.updateUser(currentUser.id, {
+        profilePicture: trimmed,
+        profileImageUrl: trimmed,
+      });
+
+      res.json({ message: "Profile picture updated", profilePicture: trimmed });
+    } catch (error) {
+      console.error("Error updating profile picture URL:", error);
+      res.status(500).json({ message: "Failed to update profile picture" });
+    }
+  });
+
   // PUT /api/user/password - Change password
   app.put("/api/user/password", doubleCsrfProtection, async (req: any, res) => {
     try {
@@ -1446,6 +1484,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const validationResult = changePasswordSchema.safeParse(req.body);
       if (!validationResult.success) {
+        console.error("[change-password] Zod validation failed:", JSON.stringify(validationResult.error.format(), null, 2));
         return res.status(400).json({
           message: "Invalid input data",
           errors: validationResult.error.errors
@@ -1600,6 +1639,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Validate input data
       const validationResult = updateUserSchema.safeParse(req.body);
       if (!validationResult.success) {
+        console.error("[update-user] Zod validation failed:", JSON.stringify(validationResult.error.format(), null, 2));
         return res.status(400).json({ 
           message: "Invalid input data", 
           errors: validationResult.error.errors 
@@ -1807,6 +1847,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Validate input data
       const validationResult = insertSeriesSchema.safeParse(req.body);
       if (!validationResult.success) {
+        console.error("[create-series] Zod validation failed:", JSON.stringify(validationResult.error.format(), null, 2));
         return res.status(400).json({ 
           message: "Invalid input data", 
           errors: validationResult.error.errors 
@@ -1845,6 +1886,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Validate input data
       const validationResult = updateSeriesSchema.safeParse(req.body);
       if (!validationResult.success) {
+        console.error("[update-series] Zod validation failed:", JSON.stringify(validationResult.error.format(), null, 2));
         return res.status(400).json({ 
           message: "Invalid input data", 
           errors: validationResult.error.errors 
@@ -2218,6 +2260,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const validation = updateSettingSchema.safeParse(req.body);
 
       if (!validation.success) {
+        console.error("[update-setting] Zod validation failed:", JSON.stringify(validation.error.format(), null, 2));
         return res.status(400).json({
           message: "Invalid setting data",
           errors: validation.error.issues.map(issue => ({
@@ -4441,6 +4484,56 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // PATCH /api/admin/chapters/:id/cover - Update chapter cover by URL or file upload (admin only)
+  app.patch("/api/admin/chapters/:id/cover", isStaff, doubleCsrfProtection, upload.single('coverImage'), async (req: any, res) => {
+    try {
+      const { id } = req.params;
+
+      const chapter = await storage.getChapter(id);
+      if (!chapter) {
+        return res.status(404).json({ message: "Chapter not found" });
+      }
+
+      let coverImageUrl: string | null = null;
+
+      if (req.file) {
+        // File was uploaded — serve via the /api/covers/ endpoint (same as series covers)
+        coverImageUrl = `/api/covers/${req.file.filename}`;
+      } else {
+        // URL was pasted — read from FormData text field
+        const pasted = req.body?.coverImageUrl as string | undefined;
+        if (pasted && pasted.trim()) {
+          const url = pasted.trim();
+          if (!/^https?:\/\//i.test(url) && !url.startsWith('/')) {
+            return res.status(400).json({ message: "coverImageUrl must be a valid URL (https://...) or a local server path" });
+          }
+          coverImageUrl = url;
+        }
+      }
+
+      if (!coverImageUrl) {
+        return res.status(400).json({ message: "Provide either a coverImage file or a coverImageUrl string" });
+      }
+
+      const updatedChapter = await storage.updateChapter(id, { coverImageUrl });
+      if (!updatedChapter) {
+        return res.status(404).json({ message: "Chapter not found" });
+      }
+
+      broadcast.chapter({
+        chapterId: id,
+        seriesId: chapter.seriesId,
+        action: 'updated',
+        data: updatedChapter
+      }, req.session?.user?.id);
+
+      res.json({ message: "Chapter cover updated successfully", chapter: updatedChapter });
+    } catch (error) {
+      console.error("Error updating chapter cover:", error);
+      res.status(500).json({ message: "Failed to update chapter cover" });
+    }
+  });
+
   // Delete chapter (admin only)
   app.delete("/api/admin/chapters/:chapterId", adminAuth, doubleCsrfProtection, async (req, res) => {
     try {
@@ -5429,6 +5522,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const validation = notificationSchema.safeParse(req.body);
       
       if (!validation.success) {
+        console.error("[notification] Zod validation failed:", JSON.stringify(validation.error.format(), null, 2));
         return res.status(400).json({ 
           message: "Invalid input", 
           errors: validation.error.errors 
@@ -6650,6 +6744,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
     } catch (error) {
       if (error instanceof z.ZodError) {
+        console.error("[add-currency] Zod validation failed:", JSON.stringify(error.format(), null, 2));
         return res.status(400).json({ message: "Invalid request data", errors: error.errors });
       }
       console.error("Error adding currency:", error);
@@ -6839,6 +6934,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.status(201).json(newPackage);
     } catch (error) {
       if (error instanceof z.ZodError) {
+        console.error("[create-currency-package] Zod validation failed:", JSON.stringify(error.format(), null, 2));
         return res.status(400).json({ message: "Invalid request data", errors: error.errors });
       }
       console.error("Error creating currency package:", error);
@@ -6987,6 +7083,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.status(201).json(newAd);
     } catch (error) {
       if (error instanceof z.ZodError) {
+        console.error("[create-ad] Zod validation failed:", JSON.stringify(error.format(), null, 2));
         return res.status(400).json({ message: "Invalid request data", errors: error.errors });
       }
       console.error("Error creating ad:", error);
@@ -7032,6 +7129,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json(updatedAd);
     } catch (error) {
       if (error instanceof z.ZodError) {
+        console.error("[update-ad] Zod validation failed:", JSON.stringify(error.format(), null, 2));
         return res.status(400).json({ message: "Invalid request data", errors: error.errors });
       }
       console.error("Error updating ad:", error);
@@ -9407,6 +9505,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.status(201).json(role);
     } catch (error) {
       if (error instanceof z.ZodError) {
+        console.error("[create-role] Zod validation failed:", JSON.stringify(error.format(), null, 2));
         return res.status(400).json({ message: "Invalid input", errors: error.errors });
       }
       console.error("Error creating role:", error);

@@ -1227,6 +1227,23 @@ export const updateUserRoleSchema = z.object({
   role: z.enum(["user", "premium", "staff", "admin", "owner"]),
 });
 
+// ---------------------------------------------------------------------------
+// Reusable flexible URL validators (must be defined before any schema uses them)
+// ---------------------------------------------------------------------------
+
+// Accepts any http/https external URL OR any local server path (/uploads/, /api/, etc.)
+// Lets users paste image links from any website AND supports all upload-endpoint paths.
+const imageUrlValidator = z.string().min(1, "Image URL cannot be empty").refine(
+  (val) => /^https?:\/\//i.test(val) || val.startsWith('/'),
+  { message: "Image must be a valid URL (https://...) or a local server path" }
+);
+
+// Accepts any http/https URL for clickable link destinations
+const linkUrlValidator = z.string().min(1, "Link URL cannot be empty").refine(
+  (val) => /^https?:\/\//i.test(val),
+  { message: "Link must be a valid URL starting with http:// or https://" }
+);
+
 // Series validation schemas
 export const insertSeriesSchema = createInsertSchema(series, {
   title: z.string().min(1, "Title is required").max(200, "Title too long"),
@@ -1236,10 +1253,7 @@ export const insertSeriesSchema = createInsertSchema(series, {
   status: z.enum(["ongoing", "completed", "hiatus", "cancelled"]).default("ongoing"),
   type: z.enum(["manga", "manhwa", "manhua", "webtoon"]).default("manga"),
   genres: z.array(z.string()).optional().transform(val => val ? JSON.stringify(val) : undefined), // Convert array to JSON string for SQLite storage
-  coverImageUrl: z.string().refine(
-    (val) => val === undefined || val.startsWith('/uploads/') || val.startsWith('/api/covers/') || val.startsWith('/api/chapters/image/') || /^https?:\/\//.test(val),
-    "Cover image must be a valid URL or upload path"
-  ).optional(),
+  coverImageUrl: imageUrlValidator.optional(),
   rating: z.coerce.number().min(0, "Rating must be at least 0").max(10, "Rating cannot exceed 10").optional(),
   totalChapters: z.coerce.number().int().min(0).optional(),
   publishedYear: z.coerce.number().int().min(1900).max(new Date().getFullYear() + 5).optional(),
@@ -1285,10 +1299,7 @@ export const insertChapterSchema = createInsertSchema(chapters, {
   title: z.string().max(200, "Chapter title too long").optional(),
   pages: z.array(z.string()).min(1, "At least one page is required").transform(val => JSON.stringify(val)), // Convert array to JSON string
   totalPages: z.coerce.number().int().min(1, "Must have at least 1 page").optional(), // Optional - computed by storage
-  coverImageUrl: z.string().refine(
-    (val) => val === undefined || val.startsWith('/uploads/') || val.startsWith('/api/covers/') || val.startsWith('/api/chapters/image/') || /^https?:\/\//.test(val),
-    "Cover image must be a valid URL or upload path"
-  ).optional(),
+  coverImageUrl: imageUrlValidator.optional(),
   isPublished: z.enum(["true", "false"]).default("true"),
   uploadedBy: z.string().optional(),
   requiresManualReorder: z.enum(["true", "false"]).default("false"),
@@ -1481,8 +1492,8 @@ export const AD_TYPES = ["banner", "sidebar", "popup", "inline"] as const;
 export const insertAdvertisementSchema = z.object({
   title: z.string().min(1, "Title is required").max(200, "Title too long"),
   description: z.string().max(1000, "Description too long").optional(),
-  imageUrl: z.string().url("Invalid image URL").or(z.string().startsWith("/uploads/", { message: "Image URL must be a valid URL or upload path" })),
-  linkUrl: z.string().url("Invalid link URL"),
+  imageUrl: imageUrlValidator,
+  linkUrl: linkUrlValidator,
   type: z.enum(AD_TYPES, { errorMap: () => ({ message: "Invalid ad type" }) }),
   placement: z.string().optional(), // Legacy field - can be provided instead of page + location
   page: z.enum(AD_PAGES, { errorMap: () => ({ message: "Invalid page" }) }).optional(),
@@ -1529,8 +1540,8 @@ export const selectAdvertisementSchema = createSelectSchema(advertisements);
 export const updateAdvertisementSchema = z.object({
   title: z.string().min(1, "Title is required").max(200, "Title too long").optional(),
   description: z.string().max(1000, "Description too long").optional(),
-  imageUrl: z.string().url("Invalid image URL").or(z.string().startsWith("/uploads/", { message: "Image URL must be a valid URL or upload path" })).optional(),
-  linkUrl: z.string().url("Invalid link URL").optional(),
+  imageUrl: imageUrlValidator.optional(),
+  linkUrl: linkUrlValidator.optional(),
   type: z.enum(AD_TYPES, { errorMap: () => ({ message: "Invalid ad type" }) }).optional(),
   placement: z.string().optional(), // Optional for backward compatibility (auto-generated from page_location)
   page: z.enum(AD_PAGES, { errorMap: () => ({ message: "Invalid page" }) }).optional(),
@@ -1611,7 +1622,7 @@ export const insertAdPerformanceHistorySchema = z.object({
 export const insertAdAssetSchema = z.object({
   adId: z.string().min(1, "Ad ID is required"),
   deviceType: z.enum(["mobile", "tablet", "desktop", "all"]),
-  imageUrl: z.string().url("Invalid image URL").or(z.string().startsWith("/uploads/", { message: "Image URL must be a valid URL or upload path" })),
+  imageUrl: imageUrlValidator,
   width: z.coerce.number().int().min(1).optional().nullable(),
   height: z.coerce.number().int().min(1).optional().nullable(),
   fileSize: z.coerce.number().int().min(0).optional().nullable(),
@@ -1638,7 +1649,7 @@ export const insertAdTemplateSchema = z.object({
   description: z.string().max(1000, "Description too long").optional(),
   type: z.enum(["banner", "sidebar", "popup", "inline"]),
   category: z.enum(["manga_promotion", "sponsor", "announcement", "partner"]),
-  thumbnailUrl: z.string().url("Invalid thumbnail URL").or(z.string().startsWith("/uploads/")).optional(),
+  thumbnailUrl: imageUrlValidator.optional(),
   defaultConfig: z.string().optional(), // JSON string
   isActive: z.enum(["true", "false"]).default("true"),
 });
@@ -1649,8 +1660,8 @@ export const updateAdTemplateSchema = insertAdTemplateSchema.partial();
 export const insertAdvertisementWithApprovalSchema = z.object({
   title: z.string().min(1, "Title is required").max(200, "Title too long"),
   description: z.string().max(1000, "Description too long").optional(),
-  imageUrl: z.string().url("Invalid image URL").or(z.string().startsWith("/uploads/", { message: "Image URL must be a valid URL or upload path" })),
-  linkUrl: z.string().url("Invalid link URL"),
+  imageUrl: imageUrlValidator,
+  linkUrl: linkUrlValidator,
   type: z.enum(["banner", "sidebar", "popup", "inline"], { errorMap: () => ({ message: "Invalid ad type" }) }),
   page: z.enum(["homepage", "manga_detail", "reader", "search_results"], { errorMap: () => ({ message: "Invalid page" }) }),
   location: z.enum(["top_banner", "bottom_banner", "sidebar", "in_content_1", "in_content_2"], { errorMap: () => ({ message: "Invalid location" }) }),
@@ -1675,8 +1686,8 @@ export const insertAdvertisementWithApprovalSchema = z.object({
 export const updateAdvertisementWithApprovalSchema = z.object({
   title: z.string().min(1, "Title is required").max(200, "Title too long").optional(),
   description: z.string().max(1000, "Description too long").optional(),
-  imageUrl: z.string().url("Invalid image URL").or(z.string().startsWith("/uploads/", { message: "Image URL must be a valid URL or upload path" })).optional(),
-  linkUrl: z.string().url("Invalid link URL").optional(),
+  imageUrl: imageUrlValidator.optional(),
+  linkUrl: linkUrlValidator.optional(),
   type: z.enum(["banner", "sidebar", "popup", "inline"], { errorMap: () => ({ message: "Invalid ad type" }) }).optional(),
   placement: z.enum(["homepage", "manga-page", "chapter-reader", "browse", "all"], { errorMap: () => ({ message: "Invalid placement" }) }).optional(),
   isActive: z.enum(["true", "false"]).optional(),
